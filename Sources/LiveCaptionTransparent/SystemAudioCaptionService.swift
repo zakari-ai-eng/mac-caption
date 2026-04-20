@@ -6,8 +6,17 @@ import ScreenCaptureKit
 import Speech
 
 final class SystemAudioCaptionService: NSObject {
-    var onTranscript: ((String) -> Void)?
+    private enum Limits {
+        static let maxRecognitionTranscriptCharacters = 6_000
+        static let maxRecognitionSessionDurationNanoseconds: UInt64 = 120_000_000_000
+        static let audioLevelPublishIntervalNanoseconds: UInt64 = 50_000_000
+        static let maxCaptureRestartDelayNanoseconds: UInt64 = 5_000_000_000
+    }
+
+    var onTranscript: ((String, Bool) -> Void)?
     var onStatus: ((String) -> Void)?
+    var onRecognitionSessionRestart: (() -> Void)?
+    var onAudioLevel: ((Double) -> Void)?
 
     private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private let audioQueue = DispatchQueue(label: "LiveCaptionTransparent.AudioQueue")
@@ -16,70 +25,159 @@ final class SystemAudioCaptionService: NSObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var stream: SCStream?
     private var isRunning = false
+    private var isStoppingRecognition = false
+    private var activeRecognitionGeneration = 0
+    private var recognitionRotationTask: Task<Void, Never>?
+    private var captureRestartTask: Task<Void, Never>?
+    private var captureRestartAttemptCount = 0
+    private var lastPublishedTranscript = ""
+    private var lastPublishedTranscriptWasFinal = false
+    private var lastAudioLevelPublishNanoseconds: UInt64 = 0
 
     func start() async {
         guard !isRunning else { return }
 
         let speechAuthorized = await requestSpeechAuthorization()
         guard speechAuthorized else {
-            onStatus?("Speech recognition permission was denied.")
+            publishStatus("Speech recognition permission was denied.")
             return
         }
 
         guard requestScreenCaptureAccess() else {
-            onStatus?("Screen Recording permission is required for system audio capture.")
+            publishStatus("Screen Recording permission is required for system audio capture.")
             return
         }
 
         guard let recognizer = speechRecognizer, recognizer.isAvailable else {
-            onStatus?("Speech recognizer is currently unavailable.")
+            publishStatus("Speech recognizer is currently unavailable.")
             return
         }
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
-        recognitionRequest = request
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            if let result {
-                self?.onTranscript?(result.bestTranscription.formattedString)
-                self?.onStatus?("Capturing the default Mac audio output.")
-            }
-
-            if let error {
-                self?.onStatus?("Speech recognition stopped: \(error.localizedDescription)")
-            }
+        guard startRecognitionSession(with: recognizer) else {
+            publishStatus("Unable to start the speech recognizer.")
+            return
         }
 
         do {
             try await startSystemAudioStream()
             isRunning = true
-            onStatus?("Capturing the default Mac audio output.")
+            publishStatus("Capturing the default Mac audio output.")
         } catch {
-            stopRecognition()
-            onStatus?("Unable to start system audio capture: \(error.localizedDescription)")
+            stopRecognition(canceledByApp: true)
+            publishStatus("Unable to start system audio capture: \(error.localizedDescription)")
         }
     }
 
     func stop() async {
         guard isRunning else { return }
         isRunning = false
+        recognitionRotationTask?.cancel()
+        recognitionRotationTask = nil
+        captureRestartTask?.cancel()
+        captureRestartTask = nil
+        captureRestartAttemptCount = 0
 
         do {
             try await stream?.stopCapture()
         } catch {
-            onStatus?("Failed to stop capture cleanly: \(error.localizedDescription)")
+            publishStatus("Failed to stop capture cleanly: \(error.localizedDescription)")
         }
 
         stream = nil
-        stopRecognition()
+        stopRecognition(canceledByApp: true)
+        publishAudioLevel(0)
     }
 
-    private func stopRecognition() {
+    func clearDisplayedTranscript() {
+        publishTranscript("", isFinal: false)
+        publishAudioLevel(0)
+        lastPublishedTranscript = ""
+        lastPublishedTranscriptWasFinal = false
+
+        guard isRunning else { return }
+        restartRecognitionSession()
+    }
+
+    private func stopRecognition(canceledByApp: Bool) {
+        isStoppingRecognition = canceledByApp
+        activeRecognitionGeneration += 1
+        recognitionRotationTask?.cancel()
+        recognitionRotationTask = nil
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
         recognitionTask = nil
         recognitionRequest = nil
+        lastPublishedTranscript = ""
+        lastPublishedTranscriptWasFinal = false
+
+        if canceledByApp {
+            DispatchQueue.main.async { [weak self] in
+                self?.isStoppingRecognition = false
+            }
+        }
+    }
+
+    private func restartRecognitionSession() {
+        guard isRunning else { return }
+        guard let recognizer = speechRecognizer, recognizer.isAvailable else { return }
+        publishRecognitionSessionRestart()
+        stopRecognition(canceledByApp: true)
+        _ = startRecognitionSession(with: recognizer)
+    }
+
+    private func startRecognitionSession(with recognizer: SFSpeechRecognizer) -> Bool {
+        let generation = activeRecognitionGeneration + 1
+        activeRecognitionGeneration = generation
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.taskHint = .dictation
+        lastPublishedTranscript = ""
+        lastPublishedTranscriptWasFinal = false
+        recognitionRequest = request
+        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            guard let self else { return }
+            guard self.activeRecognitionGeneration == generation else { return }
+
+            if let result {
+                let transcript = result.bestTranscription.formattedString
+                let isFinal = result.isFinal
+                if transcript != self.lastPublishedTranscript || isFinal != self.lastPublishedTranscriptWasFinal {
+                    self.lastPublishedTranscript = transcript
+                    self.lastPublishedTranscriptWasFinal = isFinal
+                    self.publishTranscript(transcript, isFinal: isFinal)
+                }
+                self.publishStatus("Capturing the default Mac audio output.")
+
+                if transcript.count >= Limits.maxRecognitionTranscriptCharacters {
+                    self.restartRecognitionSession()
+                    return
+                }
+            }
+
+            if let error {
+                if self.isStoppingRecognition || !self.isRunning {
+                    return
+                }
+                self.publishStatus("Speech recognition stopped: \(error.localizedDescription)")
+            }
+        }
+
+        scheduleRecognitionRotation(for: generation)
+
+        return true
+    }
+
+    private func scheduleRecognitionRotation(for generation: Int) {
+        recognitionRotationTask?.cancel()
+        recognitionRotationTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Limits.maxRecognitionSessionDurationNanoseconds)
+            guard let self else { return }
+            guard self.isRunning else { return }
+            guard self.activeRecognitionGeneration == generation else { return }
+            self.restartRecognitionSession()
+        }
     }
 
     private func requestScreenCaptureAccess() -> Bool {
@@ -93,6 +191,54 @@ final class SystemAudioCaptionService: NSObject {
         await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { status in
                 continuation.resume(returning: status == .authorized)
+            }
+        }
+    }
+
+    private func ensureRecognitionSessionActive() -> Bool {
+        if recognitionRequest != nil && recognitionTask != nil {
+            return true
+        }
+
+        guard let recognizer = speechRecognizer, recognizer.isAvailable else {
+            return false
+        }
+
+        return startRecognitionSession(with: recognizer)
+    }
+
+    private func scheduleStreamRestart() {
+        guard isRunning else { return }
+        guard captureRestartTask == nil else { return }
+
+        captureRestartAttemptCount += 1
+        let delayNanoseconds = min(
+            UInt64(captureRestartAttemptCount) * 1_000_000_000,
+            Limits.maxCaptureRestartDelayNanoseconds
+        )
+
+        publishStatus("System audio capture was interrupted. Reconnecting...")
+
+        captureRestartTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard let self else { return }
+            guard self.isRunning else { return }
+
+            let recognizerReady = self.ensureRecognitionSessionActive()
+            guard recognizerReady else {
+                self.captureRestartTask = nil
+                self.scheduleStreamRestart()
+                return
+            }
+
+            do {
+                try await self.startSystemAudioStream()
+                self.captureRestartAttemptCount = 0
+                self.captureRestartTask = nil
+                self.publishStatus("Capturing the default Mac audio output.")
+            } catch {
+                self.captureRestartTask = nil
+                self.scheduleStreamRestart()
             }
         }
     }
@@ -121,20 +267,61 @@ final class SystemAudioCaptionService: NSObject {
         try await stream.startCapture()
         self.stream = stream
     }
+
+    private func publishTranscript(_ text: String, isFinal: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onTranscript?(text, isFinal)
+        }
+    }
+
+    private func publishStatus(_ text: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onStatus?(text)
+        }
+    }
+
+    private func publishRecognitionSessionRestart() {
+        DispatchQueue.main.async { [weak self] in
+            self?.onRecognitionSessionRestart?()
+        }
+    }
+
+    private func publishAudioLevel(_ level: Double) {
+        let clamped = min(max(level, 0), 1)
+        DispatchQueue.main.async { [weak self] in
+            self?.onAudioLevel?(clamped)
+        }
+    }
 }
 
 extension SystemAudioCaptionService: SCStreamDelegate, SCStreamOutput {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        onStatus?("System audio capture stopped: \(error.localizedDescription)")
-        stopRecognition()
-        isRunning = false
+        publishAudioLevel(0)
+        self.stream = nil
+
+        guard isRunning else {
+            publishStatus("System audio capture stopped: \(error.localizedDescription)")
+            stopRecognition(canceledByApp: true)
+            return
+        }
+
+        publishStatus("System audio capture stopped: \(error.localizedDescription)")
+        scheduleStreamRestart()
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
         guard outputType == .audio else { return }
-        guard let request = recognitionRequest else { return }
         guard sampleBuffer.isValid else { return }
         guard let pcmBuffer = makePCMBuffer(from: sampleBuffer) else { return }
+
+        let level = normalizedAudioLevel(from: pcmBuffer)
+        let now = DispatchTime.now().uptimeNanoseconds
+        if now >= lastAudioLevelPublishNanoseconds + Limits.audioLevelPublishIntervalNanoseconds {
+            lastAudioLevelPublishNanoseconds = now
+            publishAudioLevel(level)
+        }
+
+        guard let request = recognitionRequest else { return }
         request.append(pcmBuffer)
     }
 
@@ -147,6 +334,7 @@ extension SystemAudioCaptionService: SCStreamDelegate, SCStreamOutput {
         guard let format = AVAudioFormat(streamDescription: streamDescription) else {
             return nil
         }
+
         let frameCount = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
         guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
             return nil
@@ -165,6 +353,51 @@ extension SystemAudioCaptionService: SCStreamDelegate, SCStreamOutput {
         }
 
         return pcmBuffer
+    }
+
+    private func normalizedAudioLevel(from pcmBuffer: AVAudioPCMBuffer) -> Double {
+        if let channelData = pcmBuffer.floatChannelData {
+            let channelCount = Int(pcmBuffer.format.channelCount)
+            let frameLength = Int(pcmBuffer.frameLength)
+            guard channelCount > 0, frameLength > 0 else { return 0 }
+
+            var sumSquares: Double = 0
+            var sampleCount = 0
+            for channelIndex in 0..<channelCount {
+                let samples = channelData[channelIndex]
+                for sampleIndex in 0..<frameLength {
+                    let sample = Double(samples[sampleIndex])
+                    sumSquares += sample * sample
+                }
+                sampleCount += frameLength
+            }
+
+            guard sampleCount > 0 else { return 0 }
+            return min(sqrt(sumSquares / Double(sampleCount)) * 4.2, 1)
+        }
+
+        if let channelData = pcmBuffer.int16ChannelData {
+            let channelCount = Int(pcmBuffer.format.channelCount)
+            let frameLength = Int(pcmBuffer.frameLength)
+            guard channelCount > 0, frameLength > 0 else { return 0 }
+
+            var sumSquares: Double = 0
+            var sampleCount = 0
+            let scale = Double(Int16.max)
+            for channelIndex in 0..<channelCount {
+                let samples = channelData[channelIndex]
+                for sampleIndex in 0..<frameLength {
+                    let sample = Double(samples[sampleIndex]) / scale
+                    sumSquares += sample * sample
+                }
+                sampleCount += frameLength
+            }
+
+            guard sampleCount > 0 else { return 0 }
+            return min(sqrt(sumSquares / Double(sampleCount)) * 4.2, 1)
+        }
+
+        return 0
     }
 }
 
