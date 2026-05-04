@@ -79,6 +79,7 @@ struct CaptionView: View {
             Button("Delete", role: .destructive) {
                 model.confirmClearTranscript()
             }
+            .keyboardShortcut(.defaultAction)
         } message: {
             Text("This will remove the current caption history. You can press Command-Z to restore it.")
         }
@@ -549,14 +550,15 @@ struct CaptionView: View {
                     set: { model.setHotkeyString($0, for: action) }
                 )
             )
-            .frame(maxWidth: .infinity, minHeight: 32)
-            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 2)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.white.opacity(model.theme == .dark ? 0.08 : 0.68))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(borderColor.opacity(0.85), lineWidth: 0.7)
             )
         }
