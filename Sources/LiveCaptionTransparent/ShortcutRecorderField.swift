@@ -139,8 +139,9 @@ final class RecorderTextField: NSTextField {
         lineBreakMode = .byTruncatingTail
         maximumNumberOfLines = 1
         usesSingleLineMode = true
-        font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        font = .monospacedSystemFont(ofSize: 14, weight: .semibold)
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
         updateDisplayText()
     }
 
